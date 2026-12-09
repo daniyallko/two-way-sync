@@ -1,6 +1,6 @@
 # Two-Way Salesforce ↔ Portal Synchronization — Design
 
-**Status:** Draft for review. Only Section 1 is developed; Sections 2–12 are intentionally TBD.  
+**Status:** Sections 1–2 drafted for review; Sections 3–12 intentionally TBD.  
 **Scope:** Customers and Contacts (~5 million current records); Salesforce ↔ portal (PostgreSQL).  
 **Decision policy:** Do not introduce CDC, Field History Tracking, Kafka, or Redis without a demonstrated requirement. Do not claim guarantees the provided interfaces cannot support.
 
@@ -69,7 +69,56 @@ Assumptions: every outbound edit requires **one** Salesforce API request; all ed
 
 ## 2. Systems, who calls whom, network boundary, and interfaces
 
-TBD.
+### 2.1 Deployment and call direction
+
+One Node.js/TypeScript codebase, deployed as **two process roles**:
+
+- **API (stateless, horizontally replicable):** serves authenticated portal creates/edits and accepts Salesforce HTTPS webhooks. It validates requests and commits local state/history to Postgres. **Only portal-originated writes enqueue outbound work**, in the same transaction as the local edit. Inbound Salesforce events are applied and audited locally **without adding a new outbound job**.
+- **Sync worker (one active, one standby):** polls the durable Postgres outbox, rechecks each pending field against current local field timestamps immediately before sending, and calls Salesforce's official Record API over HTTPS. It handles responses/retries and respects a **global 80 requests/s budget** across its Salesforce calls, including retries and any supported reads. The 10-live/70-recovery split and retry allowance are in Section 1.
+- **Postgres (shared, private):** the only inter-process coordination channel; holds current records, immutable edit history, durable outbound work, and worker coordination state. **No Kafka, Redis, or synchronous API→worker RPC.** Table layout is deferred to Section 4.
+
+```text
+Salesforce CRM --HTTPS webhook--> [public TLS ingress] --> API process(es)
+Portal users  --HTTPS requests--> [public TLS ingress] --> API process(es)
+                                               |
+                                       private SQL connection
+                                               v
+                              Postgres: records / history / outbox
+                                               ^
+                                       private SQL connection
+                                               |
+                                active worker / standby worker
+                                               |
+                                  HTTPS Record API (OAuth)
+                                               v
+                                          Salesforce CRM
+```
+
+Salesforce **initiates inbound webhooks**; portal users **initiate portal saves**; our **active worker initiates outbound Salesforce requests**. The worker has no public HTTP endpoint. Processes never share in-memory state; the API can restart after a DB commit without losing queued work.
+
+### 2.2 Network and authentication boundary
+
+- **Public network:** terminate TLS at our trusted ingress, enforce HTTPS, authenticate portal sessions, and validate Salesforce webhook authenticity **before accepting or processing event data**. Prefer a verified signature **only if the existing Salesforce sender supports signing**; otherwise use a supported shared bearer token or mutual TLS/client certificate. HTTPS alone and the payload's `changedBy` field are **not** sender authentication.
+- **Private network:** restrict Postgres to the API and worker service identities; use separate least-privilege database credentials where practical. The worker's Salesforce credentials (dedicated, exclusive sync user) are server-side secrets, never exposed to portal clients.
+- **Open verification:** confirm the actual Salesforce webhook authentication mechanism and key rotation, whether failed deliveries are retried, and whether `occurredAt` represents original edit time rather than delivery time. Do **not** assume any optional Salesforce capability is enabled.
+
+### 2.3 Interfaces (contracts at this boundary)
+
+| Caller → callee | Interface contract | Success / failure rule |
+| --- | --- | --- |
+| **Salesforce → API** | `POST /webhooks/salesforce` over HTTPS; authenticated payload with `eventId`, `recordId`, `objectType`, `occurredAt`, `changedBy`, and **partial** `changedFields` (including explicit `null` to clear). Only supported objects/fields are accepted. | Return **2xx only after** the change/deduplication decision and immutable history are committed in Postgres; repeated already-committed `eventId` may return 2xx. Reject unauthenticated requests; DB failure returns non-2xx. Exact invalid-event/retry policy is deferred. |
+| **Portal client → API** | Authenticated `POST /api/customers` or `/api/contacts` to create; `PATCH /api/{objectType}/{id}` with **only explicitly edited fields** to update. Actor comes from server-side authenticated identity; edit time is assigned server-side after row lock. | Return successful local create/save **only after** record, audit, and outbound intent commit together; response indicates Salesforce sync is pending (not already complete). Failure rolls back all three. |
+| **API ↔ Postgres** | Private SQL transactions: locally apply and audit inbound events; atomically apply, audit, and enqueue portal-originated edits. | DB commit is the durability/acknowledgment boundary. No network call to Salesforce in an API request transaction. |
+| **Worker ↔ Postgres** | Private SQL: compete for leadership, poll/claim pending outbox work, load latest field state, and persist outcomes/retry state. | Unfinished work remains durable through crashes and leader changes; exact claim/recovery rules are deferred. |
+| **Worker → Salesforce** | Authenticated HTTPS **Record API create/update** using the dedicated sync user. Send only fields still eligible under local per-field LWW. Handle success IDs for creates, validation errors, throttling, timeouts, and retries. | All requests, **including retries**, consume the 80 requests/s budget. A remote timeout after success is ambiguous: retries must be safe; support for conditional updates/idempotent creates remains an open question. |
+| **Worker → Salesforce (conditional)** | Read/query changed records for post-outage reconciliation, and conditional update capability to prevent stale remote overwrites **only if the Record API supports them**. | These operations are **not guaranteed by the brief** and, if available, must share the Salesforce API budget. Details deferred to Sections 6, 7, and 10. |
+
+### 2.4 Active/standby boundary and known limitations
+
+- Run two worker instances but permit **one leader**: acquire a **session-level Postgres advisory lock** on a **dedicated, continuously held DB connection** (not a transaction-scoped lock or a pooled connection that can silently migrate). A standby periodically attempts takeover when the lock is released.
+- On loss of the leadership connection, the old worker must stop claiming new jobs and cancel in-flight work where possible. **Advisory-lock failover does not guarantee exactly-once Salesforce calls**: a request already sent may complete after takeover. A new leader must safely recheck/retry ambiguous operations; idempotent create/conditional update support is a P0/P1 interface question.
+- The pre-send local timestamp check filters fields **already superseded by a received webhook**, but cannot see a Salesforce edit whose webhook has not yet arrived. Preventing a stale outbound update from overwriting that unseen edit depends on the **unconfirmed conditional-update interface**; rules belong in Sections 6–7.
+- A single active worker is an initial simplicity choice, **not** an assurance of capacity: use bounded HTTP concurrency plus rate limiting, and observe queue age/throughput. Postgres remains a deliberate shared dependency and potential bottleneck.
 
 ## 3. Subproblems in build order and justified components
 
