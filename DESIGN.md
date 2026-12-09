@@ -1,6 +1,6 @@
 # Two-Way Salesforce ↔ Portal Synchronization — Design
 
-**Status:** Sections 1–2 drafted for review; Sections 3–12 intentionally TBD.  
+**Status:** Sections 1–3 drafted for review; Sections 4–12 intentionally TBD.  
 **Scope:** Customers and Contacts (~5 million current records); Salesforce ↔ portal (PostgreSQL).  
 **Decision policy:** Do not introduce CDC, Field History Tracking, Kafka, or Redis without a demonstrated requirement. Do not claim guarantees the provided interfaces cannot support.
 
@@ -122,7 +122,18 @@ Salesforce **initiates inbound webhooks**; portal users **initiate portal saves*
 
 ## 3. Subproblems in build order and justified components
 
-TBD.
+Build the correctness contract first, then add persistence and delivery machinery only when the next subproblem requires them. Use a **fake CRM** for automated tests; do not load-test real Salesforce. Steps 1–2 can be tested in isolation, but **portal writes must not be enabled in production until Step 3 makes outbound work durable**.
+
+| Order | Subproblem and risk addressed | Component introduced only when needed | Completion check |
+| --- | --- | --- | --- |
+| **0 — Validate external contracts (before coding)** | Confirm webhook authentication/retry behavior and `occurredAt` meaning; whether the permitted Salesforce Record API supports **conditional updates**, changed-record **reads/queries**, and safe create retries/external IDs. These determine whether stale-write prevention, outage recovery, and idempotent creates are achievable. | **None.** Capture supported/unsupported capabilities and any weakened guarantees as explicit decisions; do not invent CDC or Field History Tracking. | A documented contract matrix with P0 gaps called out before implementation. |
+| **1 — Record identity, edit provenance, merging, and history** | Establish local identity and Salesforce-ID mapping; define independently ordered field values, per-field timestamp LWW (Salesforce wins exact millisecond ties), and immutable history of each accepted edit, including losing edits. Define origin metadata needed to recognize outbound echoes, without relying on `changedBy` alone. | **Postgres current-record/field metadata, ID mapping, and immutable history.** No queue or separate service yet. | Different-field edits merge; same-field edits resolve deterministically; two serialized portal saves both retain history. Echo classification is specified here and verified end-to-end in Step 3. |
+| **2 — Safe inbound webhook processing** | Authenticate and validate a webhook, deduplicate repeated `eventId`s, retain older events in history without rolling back newer field values, and acknowledge only after a durable commit. | **Processed-events log** plus one **transactional webhook path in the API process**; inbound handling does **not** enqueue outbound work. | Duplicate delivery produces one logical accepted event; out-of-order delivery preserves history and correct current state; DB failure cannot produce a success acknowledgment. |
+| **3 — Durable outbound sync and bounded delivery** | Make portal saves and outbound intent atomic; survive process restarts and a six-hour Salesforce outage; bound calls and retries to **80 requests/s**; handle worker failover and ambiguous HTTP outcomes. Recheck local field timestamps just before send, recognizing that this cannot detect unseen Salesforce edits. | **Transactional Postgres outbox** and **one active / one standby sync worker**, elected using a dedicated session-level advisory-lock connection; bounded HTTP concurrency and rate limiting. | A restart loses no committed work; a failed leader can be replaced; test retries, throttling, echo suppression, and the conditional-write limitation with the fake CRM. Start tracking queue age, end-to-end latency, and error rates here. |
+| **4 — Cross-system creation and dependencies** | Resolve Customer/Contact identity when either side creates records. A Contact's Salesforce create must wait for its parent Customer's Salesforce ID. A create that succeeds remotely but times out must not be blindly repeated. | **Parent dependency checks and create-result/ID mapping** in the existing worker/outbox; use an idempotent create mechanism **only if Salesforce confirms one**. | Parent-before-child ordering works; duplicate webhook/create attempts do not duplicate records; ambiguous create outcomes are held for investigation/reconciliation if safe retry cannot be proven. |
+| **5 — Outage reconciliation and operational safeguards** | After missed webhooks, discover and repair **current-state drift**, without pretending to recover missing intermediate history. Avoid clobbering newer portal edits; respect the same API budget and protect the 30-second live-sync target. | **Reconciliation job using the existing worker/Postgres**, **only if changed-record reads are supported**, plus alerts/runbooks. No new broker or cache. | Simulated outage drains the durable backlog, reconciles supported current-state gaps, and reports missing-history limitations; thresholds and escalation are finalized in Section 11. |
+
+**Cross-cutting acceptance criteria:** Verify duplicates, out-of-order changes, different-field merges, same-field conflicts, echoes, restart/failover, delayed webhooks, and ambiguous outbound responses with deterministic fake-CRM tests. Preserve the boundary between *accepted edit history* and *current field value* throughout. Details of storage, inbound/outbound algorithms, concurrency, and recovery are deferred to Sections 4–10.
 
 ## 4. Data we store
 
