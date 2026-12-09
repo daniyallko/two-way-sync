@@ -1,6 +1,6 @@
 # Two-Way Salesforce ↔ Portal Synchronization — Design
 
-**Status:** Sections 1–7 locally committed; Section 8 drafted for review; Sections 9–12 intentionally TBD.  
+**Status:** Sections 1–8 locally committed; Section 9 drafted for review; Sections 10–12 intentionally TBD.  
 **Scope:** Customers and Contacts (~5 million current records); Salesforce ↔ portal (PostgreSQL).  
 **Decision policy:** Do not introduce CDC, Field History Tracking, Kafka, or Redis without a demonstrated requirement. Do not claim guarantees the provided interfaces cannot support.
 
@@ -350,7 +350,33 @@ At the assumed **3 inbound events/s**, expect about **94.6 million** `processed_
 
 ## 9. Rule to prevent synchronization loops
 
-TBD.
+**Two layers:** (1) a hard write-path boundary prevents Salesforce events from causing new Salesforce writes, and (2) best-effort, **per-field** echo classification prevents our own outbound writes from being mistaken for newer independent edits. Echo matching is **not an exactly-once guarantee** without an operation identifier returned in the webhook.
+
+### 9.1 Structural rule — no webhook-to-outbox path
+
+- **Only authenticated portal saves** create `outbound_outbox` entries, atomically with the local record and field-history writes (Section 6).
+- **Every authenticated Salesforce webhook**, including one attributed to our dedicated sync user or to Salesforce automation, is handled by the inbound API: deduplicate by `eventId`, apply per-field LWW as appropriate, write audit evidence, and commit (Sections 5 and 8). **Never enqueue that webhook as outbound work.**
+- The worker sends **only durable portal-originated outbox jobs**. An inbound webhook may update current state or make a queued field obsolete, but cannot itself trigger another Salesforce call. This is the **hard application-level loop-prevention guarantee**; it does not control Salesforce's own automation or fix stale outbound writes.
+
+### 9.2 Classify echoes per field, not per entire event
+
+After webhook authentication and event-ID deduplication, examine **each explicitly changed field**:
+
+1. **Find plausible sent attempts** only if `changedBy` identifies the **exclusive dedicated sync user**. Match object type, Salesforce record ID, **actual field/value sent** (including explicit `null`), and a bounded send/response window; use request/response IDs **only if Salesforce makes them available for correlation**. Match against *what was actually dispatched*, not merely the originally queued fields (some may have been skipped after a local version recheck). A unique plausible match is **best-effort evidence, not cryptographic proof**.
+2. **Matched echo field:** link it to the outbound edit (`origin_edit_id` / `matched_outbox_id`), preserve the **original portal field timestamp and local sequence**, and do not treat the webhook's later `occurredAt` as a new edit or advance the field's ordering version. Record delivery/provenance evidence in the audit without counting a second independent user edit. If the local field has since changed, **do not roll it back**.
+3. **Extra or modified field:** if Salesforce automation inserts another field, normalizes a sent value, or otherwise returns a value **different from what we sent**, treat it as a **genuine Salesforce edit**, even when `changedBy` is the sync user. Apply normal per-field timestamp LWW, retain the immutable edit history, and **never enqueue it outbound**.
+4. **Unmatched or ambiguous sync-user field:** never silently drop it or assume it is an echo. Process it as a Salesforce edit under LWW, flag the audit row with `echo_classification=unmatched_sync_user` and `investigation_required=true`, and alert for investigation. A genuine sales-user webhook follows ordinary LWW regardless of similarity to an outbound value.
+
+**Mixed-webhook example:** The portal sends Contact `city=Noida`. A webhook from the sync user reports `city=Noida` and `email=updated@example.com`. If the dispatched `city` is uniquely matched, it is echo evidence (original portal time retained); the added `email` is a Salesforce edit (timestamp-tested and audited). If automation instead reports `city=NOIDA`, that changed value is a Salesforce edit, **not** an exact-value echo. No field from either event enters the outbound queue.
+
+### 9.3 Retries, failover, and limits of correlation
+
+- Duplicate **deliveries** with the same `eventId` are handled once by `processed_webhooks` (Section 8). Separate Salesforce events resulting from repeated worker attempts may have different event IDs; correlate each delivery to the **same original logical portal edit**, not a new portal edit.
+- Retain outbox records after success and preserve attempt evidence across retries/worker takeover: dispatched field/value subset, send time/window, attempt/request ID when available, and outcome. **Section 4 follow-up:** current outbox columns retain first/last sends and the last request ID, but **not a full per-attempt payload log**; expand attempt evidence before claiming reliable multi-attempt matching. Do not introduce a new service for this.
+- A real user may edit the **same field** near our outbound call. If their webhook arrives, treat it as an independent Salesforce edit, apply LWW, and audit it; **matching value and timing alone must not suppress it**. If its actor/provenance is indistinguishable from an echo, flag the ambiguity rather than asserting certainty.
+- **Residual correctness risk:** echo suppression does not protect against a newer Salesforce change whose webhook has not yet arrived, or undo a stale outbound write that has already reached Salesforce. Use the conditional-write/read-and-reconcile path **only if confirmed available** (Section 6); otherwise explicitly accept this limit. Clock skew and `occurredAt` semantics remain Section 7/P0 assumptions.
+
+**Fake-CRM tests:** exact echo; mixed echo plus automation-added field; automation-normalized value; real user edits same field during outbound; ambiguous same-value sync-user event; duplicate echo event ID; multiple attempted sends after worker failover; late echo after a newer portal edit. In every case, no inbound event creates outbound work and no confirmed echo advances its original edit time.
 
 ## 10. Six-hour outage: durable backlog, recovery, and arithmetic
 
