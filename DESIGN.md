@@ -1,6 +1,6 @@
 # Two-Way Salesforce ↔ Portal Synchronization — Design
 
-**Status:** Sections 1–9 locally committed; Section 10 drafted for review; Sections 11–12 intentionally TBD.  
+**Status:** Sections 1–11 reviewed and committed locally; Section 12 drafted for final review and local commit. No GitHub changes made by the assistant.  
 **Scope:** Customers and Contacts (~5 million current records); Salesforce ↔ portal (PostgreSQL).  
 **Decision policy:** Do not introduce CDC, Field History Tracking, Kafka, or Redis without a demonstrated requirement. Do not claim guarantees the provided interfaces cannot support.
 
@@ -436,4 +436,22 @@ Use exactly **three primary alerting metrics**. Measure from committed portal ed
 
 ## 12. Explicit exclusions from this weekend's work
 
-TBD.
+The weekend milestone focuses on a **correct, testable two-way sync engine** for Customer and Contact creates/updates, not a production-ready Salesforce deployment. The following are deliberately **out of scope**:
+
+| Excluded work | Boundary / what stays in scope |
+| --- | --- |
+| **Record deletes** (either side) | Implement creates and updates only. No deletion propagation, tombstones, or restore workflow. |
+| **Salesforce login screens, portal UI, and conflict-warning banners** | No visual workflow. **Authentication and actor verification remain mandatory** on portal and webhook APIs; the portal actor comes from trusted server-side identity. Conflicts follow the agreed per-field LWW policy and retain history, without a user-facing warning. |
+| **Multi-region deployment and production deployment hardening** | No cross-region replication, disaster-recovery orchestration, production scaling certification, or full rollout plan. **Single-active/standby worker failover, durable leases, process-restart recovery, and retry safety remain in scope.** |
+| **Real-Salesforce load tests or production integration** | Use a **fake Salesforce HTTPS/Record API server** for automated tests and failure injection; do not run performance tests against the client's Salesforce. Document the P0 Salesforce contract questions (signature/auth method, `occurredAt`, conditional updates, reads, retries, and identity/correlation). **Fake-CRM behavior is not proof of real Salesforce support.** |
+| **Kafka, Redis, Salesforce CDC, Field History Tracking** | Keep the one-codebase/two-process/one-Postgres architecture. Do not assume replayable Salesforce change history. Missed intermediate edits during a webhook outage remain an explicit limitation. |
+| **Initial import of all 5 million records** | No bulk backfill or live cutover implementation. **Seed representative Customers, Contacts, identifier mappings, and parent dependencies** for meaningful tests. Initial-import ordering/cutover remains a follow-up question. |
+| **Automated audit archival or deletion policies** | Keep append-only audit writes and **working monthly audit partition creation**; exclude automated cold-storage export/retention cleanup. Global event-ID deduplication must not be weakened by an unverified TTL. |
+| **Client request idempotency keys for portal saves** | Do not build a client-idempotency-key protocol. **Skip unchanged/no-op portal field saves** to avoid unnecessary audit rows and outbound jobs. A genuinely repeated changed request may still need later product-level idempotency support. |
+| **Automatic duplicate cleanup or uncertain-create resolution** | Preserve `investigate` for ambiguous create timeouts; supply enough evidence for **manual investigation/recovery**, not blind retry or automated record merging. |
+| **Automatic overwrites for unresolvable reconciliation conflicts** | Reconcile only values whose precedence is justified; otherwise preserve evidence and flag for investigation. Do not invent per-field Salesforce edit times from a current-record snapshot. |
+| **PagerDuty, Slack, or other external alert integrations** | Emit/record the three core metrics and specify warning/page thresholds in Section 11; wiring to an external incident platform is deferred. |
+
+**Still required for the weekend milestone:** an end-to-end fake-CRM test path for portal save → durable outbox → Salesforce API, and Salesforce webhook → deduplication/LWW → Postgres audit. Cover duplicate and mismatched event IDs, out-of-order delivery, update-before-create, missing parent and later linking, explicit `null`, concurrent same/different-field edits, Salesforce echoes and automation-added fields, throttling/`412`/timeouts, ambiguous creates, worker crash/failover, and six-hour outage/backlog recovery with the stated 80 requests/s budget. Verify that an acknowledged webhook and a successful portal save have durable history, and that incoming webhooks **never** enqueue outbound work.
+
+**Delivery caveat:** The design can demonstrate these rules against a fake CRM, but is **not production-certified** until Salesforce API capabilities and webhook delivery/authentication contracts are confirmed. Without confirmed reads or historical replay, it cannot guarantee recovery of every missed inbound event or intermediate edit.
