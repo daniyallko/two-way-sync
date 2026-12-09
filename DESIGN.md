@@ -1,6 +1,6 @@
 # Two-Way Salesforce ↔ Portal Synchronization — Design
 
-**Status:** Sections 1–8 locally committed; Section 9 drafted for review; Sections 10–12 intentionally TBD.  
+**Status:** Sections 1–9 locally committed; Section 10 drafted for review; Sections 11–12 intentionally TBD.  
 **Scope:** Customers and Contacts (~5 million current records); Salesforce ↔ portal (PostgreSQL).  
 **Decision policy:** Do not introduce CDC, Field History Tracking, Kafka, or Redis without a demonstrated requirement. Do not claim guarantees the provided interfaces cannot support.
 
@@ -183,6 +183,7 @@ Insert the event marker **in the same transaction** as current-state evaluation 
 - Identity/record: `id UUID PRIMARY KEY`, `customer_id UUID NULL REFERENCES customers(id)`, `contact_id UUID NULL REFERENCES contacts(id)`, `CHECK ((customer_id IS NULL) <> (contact_id IS NULL))`, `operation TEXT NOT NULL` (`create` / `update`), `origin_edit_id UUID NOT NULL`, `salesforce_id_at_enqueue VARCHAR(18) NULL`.
 - Payload/provenance: `changed_fields JSONB NOT NULL` (explicit deltas only), `field_versions JSONB NOT NULL` (per-field `{eventAt, source, portalSeq}` at enqueue), `payload_sha256 BYTEA NOT NULL`, `created_at TIMESTAMPTZ NOT NULL`. Retain the original field versions even when the worker skips fields that later lose LWW.
 - Execution/recovery: `status TEXT NOT NULL` (`pending`, `in_flight`, `succeeded`, `skipped`, `failed`, `investigate`); `attempt_count INTEGER NOT NULL DEFAULT 0`, `next_attempt_at TIMESTAMPTZ NULL`, `lease_owner TEXT NULL`, `lease_until TIMESTAMPTZ NULL`, `eligible_at TIMESTAMPTZ NULL`, `last_error TEXT NULL`, `last_http_status INTEGER NULL`, `first_sent_at TIMESTAMPTZ NULL`, `last_sent_at TIMESTAMPTZ NULL`, `last_request_id TEXT NULL`, `salesforce_response_id VARCHAR(18) NULL`, `completed_at TIMESTAMPTZ NULL`, `investigation_reason TEXT NULL`.
+- Per-attempt correlation: `dispatch_attempts JSONB NOT NULL DEFAULT '[]'::jsonb` — an ordered array of bounded attempt objects: `{attemptId, claimToken, sentAt, finishedAt, salesforceRecordId, sentFields, payloadSha256, requestId, httpStatus, outcome, errorCategory}` (nullable when unknown). Persist the exact **field subset actually dispatched** and a send-intent entry **before** the external request; update its outcome after the response under the current claim token. A process crash can leave an attempt outcome unknown. Limit automated retries and move exhausted/ambiguous work to `investigate` rather than growing JSON indefinitely. Store only useful response metadata, protect field values as PII, and retain the evidence through the agreed echo-matching window.
 
 **Status / index rule:** Set `eligible_at = next_attempt_at` for `pending`, `eligible_at = lease_until` for `in_flight`; set it to `NULL` for terminal or `investigate` states. Claim due work with a short DB transaction, `eligible_at <= clock_timestamp()`, and `FOR UPDATE SKIP LOCKED`. Use one **static partial index** covering both pending jobs and expired leases:
 
@@ -372,7 +373,7 @@ After webhook authentication and event-ID deduplication, examine **each explicit
 ### 9.3 Retries, failover, and limits of correlation
 
 - Duplicate **deliveries** with the same `eventId` are handled once by `processed_webhooks` (Section 8). Separate Salesforce events resulting from repeated worker attempts may have different event IDs; correlate each delivery to the **same original logical portal edit**, not a new portal edit.
-- Retain outbox records after success and preserve attempt evidence across retries/worker takeover: dispatched field/value subset, send time/window, attempt/request ID when available, and outcome. **Section 4 follow-up:** current outbox columns retain first/last sends and the last request ID, but **not a full per-attempt payload log**; expand attempt evidence before claiming reliable multi-attempt matching. Do not introduce a new service for this.
+- Retain outbox records after success and preserve attempt evidence across retries/worker takeover in Section 4’s `dispatch_attempts`: exact dispatched field/value subset, send time/window, attempt/request ID when available, and outcome. It improves correlation but is not proof of echo identity without a webhook-carried operation ID. Do not introduce a new service for this.
 - A real user may edit the **same field** near our outbound call. If their webhook arrives, treat it as an independent Salesforce edit, apply LWW, and audit it; **matching value and timing alone must not suppress it**. If its actor/provenance is indistinguishable from an echo, flag the ambiguity rather than asserting certainty.
 - **Residual correctness risk:** echo suppression does not protect against a newer Salesforce change whose webhook has not yet arrived, or undo a stale outbound write that has already reached Salesforce. Use the conditional-write/read-and-reconcile path **only if confirmed available** (Section 6); otherwise explicitly accept this limit. Clock skew and `occurredAt` semantics remain Section 7/P0 assumptions.
 
@@ -380,7 +381,37 @@ After webhook authentication and event-ID deduplication, examine **each explicit
 
 ## 10. Six-hour outage: durable backlog, recovery, and arithmetic
 
-TBD. (Baseline arithmetic is recorded in Section 1; operational design belongs here.)
+### 10.1 During the six-hour Salesforce outage
+
+- **Durable work:** Portal saves continue to commit the record, immutable field history, and `outbound_outbox` intent **in one Postgres transaction**. Jobs stay on disk across API/worker restarts; webhook history is durably accepted when delivery succeeds. Salesforce-originated edits whose webhooks never arrive **cannot be reconstructed as individual historical edits**.
+- **One global circuit breaker:** The active worker treats repeated connection failures/5xx as an outage, suspends bulk dispatch, and makes only **low-frequency, jittered health probes** through the same 80 requests/s rate limiter. Honor `429`/`Retry-After`; pause on credential-wide failures until corrected. **Do not rewrite every pending job on each failed probe.** A new leader starts conservatively rather than assuming Salesforce has recovered.
+- **Crash safety:** Pending rows remain `pending`; jobs left `in_flight` can be reclaimed after their `lease_until` using `outbound_outbox_due_idx`, a new claim token, and `FOR UPDATE SKIP LOCKED` in short transactions. A lease expiry does not prove the previous Salesforce call failed. Ambiguous creates go to `investigate`, never an automatic duplicate create (Section 6). Do not hold Postgres transactions open during HTTP calls.
+- **Database health:** 43,200–216,000 new jobs over six hours is plausible for Postgres, **not a tested capacity guarantee**. Keep transactions short, avoid mass status updates or hot-row scans, monitor outbox/index disk growth, autovacuum lag, dead tuples, connection/lock waits, and free space. Keep terminal job and `dispatch_attempts` retention long enough for echo investigation; avoid unbounded retries/JSON growth.
+
+### 10.2 Recovery scheduling and fairness
+
+1. After a few successful probes, **ramp up gradually** (illustratively 10 → 30 → 60 → 80 requests/s), backing off immediately on throttling/error spikes. The cap is **80 total Salesforce API requests/s**, including outbound writes, retries, reads, reconciliation, and probes; the contractual maximum is 100/s.
+2. Use **two logical outbox lanes** over the *existing table*, not two new queues: newer portal work created after a recorded recovery cutoff (**live**) and pre-recovery work (**backlog**). Persist/reconstruct the cutoff across leader failover; prioritize live work while giving backlog a nonzero allocation. The existing due index finds eligible work; verify the query plan for efficient live selection at 216,000 pending rows, and add a targeted index only if needed. Work on different records proceeds concurrently; on one record, respect create dependencies and ordering.
+3. Start with a **dynamic, work-conserving** budget: **10 requests/s live**, **60 backlog (including its retries)**, **10 reconciliation reads**. Any unused allocation can be borrowed; if live traffic needs more than 10/s for retries or bursts, **borrow from backlog first**, then reconciliation to protect the 30-second target. Backlog may finish later. The 10/s live slice alone has *no* headroom at the assumed 10 outbound edits/s peak, and source delivery/API latency can still violate the SLO.
+4. Before each outbound send, compare queued field versions against current local winners; **skip only superseded fields**, retain their original audit history, and preserve per-record send ordering. Failed/blocked jobs back off independently with exponential backoff + jitter (and `Retry-After` where supplied); an unresolved parent/create blocks its **own dependent record**, not unrelated work. Use current claim tokens to prevent a stale leader from finalizing reclaimed jobs; remote calls themselves cannot be fenced perfectly.
+
+### 10.3 Inbound current-state reconciliation — conditional on read/query support
+
+- Start a changed-record reconciliation **early in recovery**, alongside outbound drain, **only if** Salesforce provides a usable read/query interface, a source-side change watermark, and pagination. Persist a scan window, cursor, and completed watermark in `sync_watermarks`; rescan a **five-minute overlap** at window boundaries, and advance the completed watermark **only after all pages and merges commit**. If the API lacks safe snapshot/pagination semantics, the overlap is a best-effort mitigation, not proof of completeness.
+- Read the Salesforce **current state**, find missing or drifted records, and merge only fields whose precedence can be justified by available metadata or accepted events. A snapshot **does not reveal intermediate lost edits or necessarily each field's edit timestamp**. Never invent missing history or blindly overwrite newer portal values. Defer unorderable same-field conflicts for investigation. Reconciliation does **not** create portal-origin outbound work; existing outbound jobs are independently checked before send.
+- Give reconciliation its initial **10 requests/s** allocation and count every read/page toward the 80/s ceiling. Starting it early reduces stale-state exposure but cannot eliminate unseen-edit races without confirmed **conditional Salesforce writes** (Sections 6–7). If reads/queries are unavailable, mark reconciliation unavailable and alert: the design cannot guarantee recovery of missed inbound current state. The total scan duration cannot be calculated without the number of changed records and API page size.
+
+### 10.4 Backlog arithmetic (steady-state estimates)
+
+Assume one Salesforce **write request per queued outbound edit**, no coalescing/skips, full allocated throughput after ramp-up, and **10% of the backlog lane reserved for retries**. The numbers exclude ramp-up delay, conditional-read overhead beyond allocated budgets, and extra Salesforce throttling; they are estimates rather than a promised catch-up SLO.
+
+| Six-hour scenario | Queued outbound edits | Section 1 baseline: no reconciliation (`70 × 0.9 = 63` useful writes/s) | Recovery with reads (`60 × 0.9 = 54` useful writes/s) |
+| --- | ---: | ---: | ---: |
+| Average: 2 outbound edits/s | `2 × 21,600 = 43,200` | `43,200 ÷ 63 ÷ 60 = 11.4 min` | **`43,200 ÷ 54 ÷ 60 = 13.3 min`** |
+| Sustained peak: 10 outbound edits/s | `10 × 21,600 = 216,000` | `216,000 ÷ 63 ÷ 60 = 57.1 min` | **`216,000 ÷ 54 ÷ 60 = 66.7 min`** |
+
+The **11.4/57.1-minute** Section 1 estimates remain the **no-reconciliation baseline**. Actual drain time grows if live work borrows bandwidth, ramp-up is slow, retries exceed the 10% allowance, or reads/conditional updates consume write capacity; it may shrink if older edits are superseded and safely skipped. Reconciliation scanning time is **separate** and is not guaranteed by these figures.
+
 
 ## 11. Three operational metrics and escalation thresholds
 
