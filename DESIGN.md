@@ -1,6 +1,6 @@
 # Two-Way Salesforce ↔ Portal Synchronization — Design
 
-**Status:** Sections 1–5 locally committed; Section 6 drafted for review; Sections 7–12 intentionally TBD.  
+**Status:** Sections 1–6 locally committed; Section 7 drafted for review; Sections 8–12 intentionally TBD.  
 **Scope:** Customers and Contacts (~5 million current records); Salesforce ↔ portal (PostgreSQL).  
 **Decision policy:** Do not introduce CDC, Field History Tracking, Kafka, or Redis without a demonstrated requirement. Do not claim guarantees the provided interfaces cannot support.
 
@@ -286,7 +286,43 @@ All Salesforce **Record API calls** (writes, conditional-write reads, retries, r
 
 ## 7. Rule for concurrent edits on the same record
 
-TBD.
+### 7.1 Field-level winner and retained history
+
+Treat **each syncable field independently**. For each accepted edit, compare its **logical edit time** with the current field's stored `<field>_at`; **do not use webhook arrival time, outbox send time, or audit ingestion time** to decide the winner.
+
+- **Salesforce:** use webhook `occurredAt`, assumed to be the source edit time (P0 validation in Section 1).
+- **Portal:** lock the record with `FOR NO KEY UPDATE`, increment `portal_seq`, then read `clock_timestamp()` from Postgres. Use an effective millisecond timestamp strictly greater than the record's previous portal effective timestamp (and the sequence as a local tie-break), so a later **serialized portal save** wins even if the database clock moves backward or two saves land in one millisecond. Preserve the observed clock time separately from this effective ordering time. This is a local ordering policy, **not** a cross-system clock fix.
+- **Winner:** newer field timestamp wins. For an **exact millisecond tie across sources**, Salesforce wins. An older incoming field does not change current state; it **still produces an immutable audit row**. Different fields do not compete with one another.
+- **History:** retain both accepted conflicting edits with source, authenticated/source actor, event time, ingestion time, observed prior local value, and `applied_at_ingest`. This flag says whether an event won **when ingested**, not whether it is still current. Duplicate delivery of one `eventId` is not a new edit; a verified outbound echo is not a second independent edit (Sections 5, 8–9).
+
+**Same-source Salesforce tie:** Two *different* Salesforce edits to the same field may share the same millisecond `occurredAt`. The brief supplies no Salesforce sequence/revision, so timestamps alone **cannot prove their order**. Preserve both in history and flag an ambiguous same-source tie for investigation rather than claiming a chronologically correct winner. **P0 follow-up:** confirm timestamp precision or an available source ordering token; if neither exists, accept this limitation or explicitly choose a non-chronological deterministic tie-break (which may require extra per-field metadata).
+
+### 7.2 Simultaneous portal saves
+
+Both valid portal saves succeed, even when they touch the same field. Each transaction locks the row, applies **only fields explicitly changed in its request**, writes history, and adds its outbound intent atomically (Section 6). A later lock holder receives the later portal sequence/effective time.
+
+| Case | Example | Result |
+| --- | --- | --- |
+| Different fields | User A changes `phone` to `9999`; User B changes `city` to `Noida`. | Both fields survive, regardless of save order; both edits are audited. |
+| Same field | User A saves `city=Delhi`, then User B's serialized save sets `city=Noida`. | `Noida` is current; both `Delhi` and `Noida` edits remain in history. |
+| Cross-system, delayed webhook | Salesforce changes `city=Delhi` at `10:00:01`; portal changes it to `Noida` at `10:00:02`; Delhi webhook arrives at `10:00:05`. | `Noida` stays current, assuming timestamps are comparable; the older Delhi edit is audited as a losing event. |
+
+Successful portal save means **locally committed**, not that its value will remain current indefinitely or has already reached Salesforce. Do not submit stale full-record forms as field deltas.
+
+### 7.3 Explicit `null` and Contact parent changes
+
+- For nullable fields, **present with `null` means clear the field**; an **omitted key means no edit**. An explicit clear receives a timestamp and audit entry and competes under exactly the same LWW rule as a non-null value. Do not infer a clear from a missing webhook property.
+- Treat a Contact's **parent relationship** as one LWW field, but represent it using the two Section 4 columns; never let a losing relationship event overwrite a newer winner.
+- **Portal reassignment:** if a portal user moves Contact C from Customer A to a **local Customer B without a Salesforce ID**, set `contacts.customer_id = B.id` immediately (and clear `pending_parent_salesforce_id`); audit the relationship edit. The outbound worker **waits for B's Salesforce ID** before sending the reassignment. Do **not** put a synthetic value into `pending_parent_salesforce_id`.
+- **Inbound Salesforce reassignment:** if the winning webhook points to a Salesforce Customer not yet known locally, set `customer_id = NULL` and `pending_parent_salesforce_id = <Salesforce Customer ID>`. Link it later on Customer arrival **without changing the original relationship edit time or creating a new user edit** (Section 5).
+- Acquire required **Customer locks in sorted local-ID order, then the Contact lock**, with the parent-ID advisory-lock ordering from Section 5 where relevant. Recheck the Contact's winning relationship version before resolving a pending parent; preserve the invariant that **exactly one** of `customer_id` and `pending_parent_salesforce_id` is populated.
+- The current schema **does not support clearing a Contact's parent to NULL with no replacement**. Whether orphan/unparented Contacts are valid is an open domain question; if allowed, revisit Section 4's exactly-one check and inbound validation rather than silently treating `null` as omission.
+
+**Reassignment example:** Contact C is moved by the portal from A to local B at `10:00:02` (B not yet synced). A delayed Salesforce webhook assigning C back to A with `occurredAt=10:00:01` is audited but does not reverse the parent. The worker waits until B has a Salesforce ID before issuing the parent change.
+
+### 7.4 Correctness boundary
+
+**Timestamp LWW is a deterministic policy, not proof of actual human edit order.** Clock skew between Salesforce and Postgres, source timestamp semantics, and artificially monotonic portal timestamps can cause an older real-world edit to win. A locally current portal field can also overwrite an **unseen newer Salesforce edit** when its webhook is delayed; the pre-send local version check cannot detect this. Use the conditional-write/read-and-reconcile path in Section 6 **only if the permitted Salesforce API supports it**; otherwise document the weakened guarantee. Never use an echoed Salesforce delivery timestamp to make our own earlier portal edit newer.
 
 ## 8. Rule for duplicate and out-of-order webhooks
 
