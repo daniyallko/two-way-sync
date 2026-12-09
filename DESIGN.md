@@ -1,6 +1,6 @@
 # Two-Way Salesforce ↔ Portal Synchronization — Design
 
-**Status:** Sections 1–5 drafted for review; Sections 6–12 intentionally TBD.  
+**Status:** Sections 1–5 locally committed; Section 6 drafted for review; Sections 7–12 intentionally TBD.  
 **Scope:** Customers and Contacts (~5 million current records); Salesforce ↔ portal (PostgreSQL).  
 **Decision policy:** Do not introduce CDC, Field History Tracking, Kafka, or Redis without a demonstrated requirement. Do not claim guarantees the provided interfaces cannot support.
 
@@ -150,7 +150,15 @@ Build the correctness contract first, then add persistence and delivery machiner
 
 Portal transactions lock the record, increment `portal_seq`, then assign a timestamp using `clock_timestamp()` after the lock. To prevent **portal-to-portal** clock rollback/ties, choose a per-record monotonic effective edit time greater than `last_portal_edit_at` (at millisecond precision), while recording the raw observed time separately in history. Salesforce wins an exact cross-source millisecond tie. This local ordering fix does **not** solve Salesforce/portal clock skew; artificially advanced local times are an acknowledged tradeoff.
 
-**Indexes:** Primary keys on `id`; unique B-tree indexes on `salesforce_id` (Postgres permits multiple `NULL`s); B-tree index on `contacts(customer_id)` for relationship lookup. No indexes on each field value/timestamp/source by default. Canonical handling of Salesforce 15- versus 18-character IDs remains an interface-validation question.
+**Indexes:** Primary keys on `id`; unique B-tree indexes on `salesforce_id` (Postgres permits multiple `NULL`s); B-tree index on `contacts(customer_id)` for relationship lookup. Add a partial B-tree index for resolving Contacts received ahead of their Customer:
+
+```sql
+CREATE INDEX contacts_pending_parent_idx
+  ON contacts (pending_parent_salesforce_id, id)
+  WHERE pending_parent_salesforce_id IS NOT NULL;
+```
+
+No indexes on each field value/timestamp/source by default. Canonical handling of Salesforce 15- versus 18-character IDs remains an interface-validation question.
 
 ### 4.2 Immutable field history: `field_audit_history`
 
@@ -212,7 +220,7 @@ Columns: `scope TEXT PRIMARY KEY` (e.g., `Customer` or `Contact`), `last_complet
 
 - **Consistent lock order:** parent-key advisory lock(s), then Customer row(s), then Contact row(s) ordered by local UUID. Do **not** lock a Contact and later acquire its Customer lock. A webhook updating only a Contact's non-relationship fields locks that Contact alone.
 - Retry the **entire transaction** after Postgres deadlock `40P01` (or serialization failure `40001`) with bounded jitter. Never acknowledge a rolled-back transaction. Parent linking may wait on another Contact webhook; the shared order prevents a parent↔child lock cycle but does not prevent all possible deadlocks.
-- The Customer-arrival lookup requires a fast index on unresolved children: **propose adding** `CREATE INDEX contacts_pending_parent_idx ON contacts (pending_parent_salesforce_id, id) WHERE pending_parent_salesforce_id IS NOT NULL;` to Section 4 on the next agreed revision. That previously committed section is **not changed here**. Do not run an unindexed scan of millions of Contacts per Customer event.
+- The Customer-arrival lookup uses `contacts_pending_parent_idx` (defined in Section 4) to avoid scanning millions of Contacts for unresolved children.
 - If one Customer has a very large number of waiting Contacts, linking all of them in one transaction could breach the **30-second** target and hold locks too long. The default is same-transaction linking as requested; establish a maximum fan-out or switch to bounded follow-up batches if measurements require it.
 
 | Outcome | HTTP response | Meaning |
@@ -235,7 +243,46 @@ Columns: `scope TEXT PRIMARY KEY` (e.g., `Customer` or `Contact`), `last_complet
 
 ## 6. Outbound path: portal edit to Salesforce Record API
 
-TBD.
+**Boundary:** Portal users call our authenticated HTTPS API; only the **active sync worker** calls Salesforce's HTTPS Record API using the dedicated integration user. The API and worker exchange work **only through Postgres**, not synchronous calls or in-memory messages. Portal success means the local edit and outbound intent committed; **it does not mean Salesforce has accepted the edit**. Inbound Salesforce webhooks never create outbound jobs.
+
+### 6.1 Portal save: atomic local transaction
+
+1. Authenticate the portal user; accept only explicitly changed, allowlisted fields. Take the actor from server-side authentication, not the caller's `editedBy` or clock. A portal create gets an internal UUID immediately; its `salesforce_id` stays NULL until confirmed remotely.
+2. Begin a transaction. Follow Section 5's lock order when a parent and child are involved (**Customer before Contact**); lock the edited row with `FOR NO KEY UPDATE`. Increment its `portal_seq`, take `clock_timestamp()` **after** the lock, and apply the agreed monotonic per-record timestamp/tie rule.
+3. Apply each changed field, write one immutable audit row per field, and insert a single `outbound_outbox` job with `origin_edit_id`, changed-field delta, and **each field's exact version** (`eventAt`, `source`, `portalSeq`). Do all three in **one transaction**; commit before returning success (`200` or `202`, with sync pending).
+4. If the transaction fails, no local edit is acknowledged and no outbound intent survives independently. Client retries are an unresolved **portal-save idempotency** question: without a stable client request ID and uniqueness enforcement, a retry after a lost HTTP response may create a second logical edit and audit/outbox entries.
+
+### 6.2 Worker: claim and prepare, without holding a transaction across HTTP
+
+1. Only the elected worker leader (dedicated **session-level** Postgres advisory-lock connection) dispatches. With bounded concurrency, claim due `pending` or lease-expired `in_flight` jobs in short transactions using `FOR UPDATE SKIP LOCKED` and Section 4's `outbound_outbox_due_idx`; set `in_flight`, a new opaque `lease_owner` **claim token**, `lease_until`, and `eligible_at = lease_until` atomically. Avoid head-of-line blocking: deferred or failed jobs do **not** block unrelated records.
+2. Enforce **one outbound request in flight per local record**, including across create/update jobs. Select its next eligible job in stable enqueue order; later jobs on that record wait, while other records proceed concurrently. After lease recovery, treat an older attempt's remote outcome as potentially unknown (see 6.4).
+3. Before dispatch, reload the latest local record and compare each queued `field_versions` entry to the **current field version**. Remove any field superseded by a later webhook or portal edit; if no fields survive an update, mark the job `skipped`. Send **partial field updates only**, never a stale whole-record snapshot. This check reduces stale writes but cannot see a Salesforce edit whose webhook has not arrived, or close the check-to-HTTP race.
+4. For a Contact created locally, require its parent Customer to have a confirmed Salesforce ID before sending the Contact create. Otherwise release/defer its job with a later `next_attempt_at`, without occupying a worker slot or blocking unrelated jobs. Refresh the create payload from the latest eligible local fields and map the confirmed parent Salesforce ID. Once a Salesforce ID exists for a record, dispatch subsequent changes as updates; do not create it twice.
+
+### 6.3 Rate budget and HTTP result handling
+
+All Salesforce **Record API calls** (writes, conditional-write reads, retries, reconciliation reads if applicable) share one worker-enforced budget of **at most 80 requests/s**, below the stated 100 requests/s limit. Bound HTTP concurrency and use pacing/token-bucket enforcement; concurrency alone is not a rate limiter. Prioritize live jobs with a **10 requests/s reservation**; allocate **70 requests/s** to recovery work, of which 10% (7 requests/s) is planned retry headroom (63 useful recovery requests/s). This is an allocation assumption, **not** a guarantee if reads, actual retries, or live bursts consume more. Never let reconciliation starve live traffic.
+
+| Salesforce outcome | Worker action |
+| --- | --- |
+| **2xx create** | Persist returned Salesforce ID on the correct local record; mark job succeeded **atomically**, conditional on the current lease token. Unblock child creates. If the ID conflicts with an existing mapping, investigate, do not guess. |
+| **2xx update** | Mark succeeded with response/request metadata using the claim token. Retain original portal edit provenance; the API response does **not** advance the field's logical edit timestamp. |
+| **412 precondition failed** | Only if conditional writes **and** reads are confirmed: fetch the latest Salesforce record (budgeted API call), compare with verified source change metadata/known local field versions, and merge defensible newer values locally without manufacturing missing edit history. Drop fields that no longer win; retry only surviving fields using a **fresh** Salesforce precondition. Cap at **3 conditional retries**, then mark `investigate` for review rather than looping indefinitely. |
+| **429 / Retry-After, 5xx, temporary network failure** | Reschedule with bounded exponential backoff + jitter, honoring `Retry-After` when present; do not spin on one failed job. Count every HTTP attempt against the 80 requests/s budget. |
+| **Definitive validation/authorization failure (other 4xx)** | Mark failed and alert; do not endlessly retry an unchanged request. Credential-wide failures should pause dispatch. |
+| **Create timed out / unknown outcome** | Set `investigate`: Salesforce might have created the record. **Never blindly resend create** without a verified idempotent create/upsert or lookup mechanism. |
+| **Update timed out / unknown outcome** | Do not assume failure or success. Recheck local versions; if supported, read/conditionally retry. Without safe remote-state verification, flag the risk and avoid a blind stale overwrite. |
+
+**412 limitation:** A read of a **current Salesforce record** does not by itself reveal each field's historical edit time. Thus it cannot always prove whether a returned field is newer than a portal edit. The proposed merge/retry works only for fields whose ordering is supportable from confirmed Salesforce metadata/webhooks; unresolved same-field ordering goes to `investigate` rather than inventing timestamps or overwriting blindly. Conditional updates are assumed to be record-level unless Salesforce confirms finer-grained semantics; they can return `412` after even an unrelated field changes. If **either** conditional writes or reads are unavailable, we explicitly accept that unseen newer Salesforce edits may be overwritten; the local pre-send check alone provides no cross-system guarantee.
+
+### 6.4 Recovery, failover and correctness boundaries
+
+- Every outbox state change after an HTTP attempt must be conditional on the job's **current claim token** (and expected state). A superseded worker may not mark a reclaimed job succeeded or failed. Worker leadership loss stops *new* dispatch; network requests already in flight cannot be remotely cancelled or fenced by Postgres.
+- A standby may reclaim an expired lease and resend an **update** that the old leader already sent. Use stable payloads, per-record serialization, version checks, and conditional remote writes **where supported**; these mitigate but cannot eliminate remote duplicates or reordering across a failover. Do not infer remote failure from lease expiry. Keep a bounded worker in-flight count and failover handoff/timeout guard so overlapping leaders do not burst through the Salesforce budget.
+- A failed job backs off independently; newer jobs **on the same record** must not overtake an unresolved older create or update. If a job reaches `investigate`, dependent same-record jobs may need to pause until identity/ordering is resolved, but unrelated records keep moving.
+- Persist `attempt_count`, last error/status, request IDs when available, send times, payload hash, `origin_edit_id`, and Salesforce ID in the existing outbox for diagnosing retries and matching subsequent dedicated-sync-user webhook echoes. **Actor + matching field values are not proof of echo identity**; unmatched sync-user webhooks still go through inbound LWW and are flagged (Section 5).
+
+**Contract dependencies / P0 checks:** Verify Salesforce supports conditional Record API writes, reads and a usable revision/precondition token, plus create idempotency/lookup if offered. Until confirmed, the 30-second target is conditional on healthy Salesforce latency/delivery and available API capacity, and we cannot promise protection from **unseen** Salesforce edits. The complete cross-system conflict and loop rules are deferred to Sections 7 and 9.
 
 ## 7. Rule for concurrent edits on the same record
 
