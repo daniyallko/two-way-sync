@@ -1,6 +1,6 @@
 # Two-Way Salesforce ↔ Portal Synchronization — Design
 
-**Status:** Sections 1–3 drafted for review; Sections 4–12 intentionally TBD.  
+**Status:** Sections 1–4 drafted for review; Sections 5–12 intentionally TBD.  
 **Scope:** Customers and Contacts (~5 million current records); Salesforce ↔ portal (PostgreSQL).  
 **Decision policy:** Do not introduce CDC, Field History Tracking, Kafka, or Redis without a demonstrated requirement. Do not claim guarantees the provided interfaces cannot support.
 
@@ -137,7 +137,62 @@ Build the correctness contract first, then add persistence and delivery machiner
 
 ## 4. Data we store
 
-TBD.
+**Six tables:** `customers`, `contacts`, `field_audit_history`, `processed_webhooks`, `outbound_outbox`, and `sync_watermarks`. PostgreSQL is the source of truth for **locally observed current state, accepted history, deduplication, and pending delivery**. The schema does not imply that missed Salesforce edits can be reconstructed.
+
+### 4.1 Current records: `customers` and `contacts`
+
+| Table | Columns (suggested PostgreSQL types) | Constraints / purpose |
+| --- | --- | --- |
+| `customers` | `id UUID`, `salesforce_id VARCHAR(18) NULL`, `name TEXT`, `status TEXT`, `owner TEXT`, `portal_seq BIGINT NOT NULL DEFAULT 0`, `last_portal_edit_at TIMESTAMPTZ NULL`, `created_at TIMESTAMPTZ`, `updated_at TIMESTAMPTZ` | `id` primary key; unique nullable `salesforce_id`. Salesforce-created and portal-created records share the same local ID model. |
+| `contacts` | `id UUID`, `salesforce_id VARCHAR(18) NULL`, `customer_id UUID NULL`, `pending_parent_salesforce_id VARCHAR(18) NULL`, `full_name TEXT`, `phone TEXT`, `email TEXT`, `city TEXT`, `owner TEXT`, `portal_seq BIGINT NOT NULL DEFAULT 0`, `last_portal_edit_at TIMESTAMPTZ NULL`, `created_at TIMESTAMPTZ`, `updated_at TIMESTAMPTZ` | `id` primary key; unique nullable `salesforce_id`; `customer_id` references `customers(id)`; exactly one of `customer_id` / `pending_parent_salesforce_id` must be non-NULL. The latter retains an inbound parent reference until resolution; resolution rules are deferred to the creation-dependency step in Section 3 and Sections 5–6. |
+
+**Per-field metadata columns:** For each syncable value in either table, store `<field>_at TIMESTAMPTZ`, `<field>_source TEXT` (`portal` / `salesforce`), and `<field>_portal_seq BIGINT NULL`. Apply this convention to `customers.{name,status,owner}` and `contacts.{full_name,phone,email,city,owner,customer_id}`. The `customer_id` field's metadata participates in field-level merging too. A value can be `NULL` while its metadata records an explicit clear; `NULL` metadata indicates not yet observed. Store source-side edit time rather than webhook arrival time as `<field>_at`.
+
+Portal transactions lock the record, increment `portal_seq`, then assign a timestamp using `clock_timestamp()` after the lock. To prevent **portal-to-portal** clock rollback/ties, choose a per-record monotonic effective edit time greater than `last_portal_edit_at` (at millisecond precision), while recording the raw observed time separately in history. Salesforce wins an exact cross-source millisecond tie. This local ordering fix does **not** solve Salesforce/portal clock skew; artificially advanced local times are an acknowledged tradeoff.
+
+**Indexes:** Primary keys on `id`; unique B-tree indexes on `salesforce_id` (Postgres permits multiple `NULL`s); B-tree index on `contacts(customer_id)` for relationship lookup. No indexes on each field value/timestamp/source by default. Canonical handling of Salesforce 15- versus 18-character IDs remains an interface-validation question.
+
+### 4.2 Immutable field history: `field_audit_history`
+
+**One row per changed field, per accepted edit** (so an event modifying three fields produces three audit rows). Columns:
+
+- Identity/relationship: `audit_id UUID`, `ingested_at TIMESTAMPTZ NOT NULL`, `edit_id UUID NOT NULL` (same logical edit across its field rows); `customer_id UUID NULL REFERENCES customers(id)`; `contact_id UUID NULL REFERENCES contacts(id)`; `CHECK ((customer_id IS NULL) <> (contact_id IS NULL))`.
+- What/where: `field_name TEXT NOT NULL`, `previous_local_value JSONB`, `new_value JSONB`, `actor TEXT NOT NULL`, `source TEXT NOT NULL` (`portal` / `salesforce`), `event_at TIMESTAMPTZ NOT NULL` (source edit time or assigned portal edit time), `received_at TIMESTAMPTZ NOT NULL`, `portal_seq BIGINT NULL`.
+- Provenance/outcome: `webhook_event_id TEXT NULL`, `origin_outbox_id UUID NULL`, `applied_at_ingest BOOLEAN NOT NULL`, `echo_classification TEXT NOT NULL` (`not_echo` / `matched` / `unmatched_sync_user`), `matched_outbox_id UUID NULL`, `investigation_required BOOLEAN NOT NULL DEFAULT FALSE`, `investigation_reason TEXT NULL`.
+
+`previous_local_value` means the value **we observed before applying the event**, not a guaranteed Salesforce historical before-value. `applied_at_ingest` records the decision **at ingestion**, not whether the value is still current. Distinct, late losing events are still appended; retransmission of the **same** `eventId` is not appended twice. A matched echo may be recorded as delivery/provenance evidence but must not count as a second independent user edit. Unmatched dedicated-sync-user events are processed under LWW and flagged for investigation, never silently dropped.
+
+**Growth / indexes:** At 5 edits/s and one field/edit, about **157,680,000 rows/year**; multiply by average changed fields/edit. Partition monthly by `ingested_at`. Use composite primary key `(ingested_at, audit_id)` because PostgreSQL partitioned-table unique constraints must include the partition key. Create partial, per-partition B-tree lookup indexes on `(customer_id, ingested_at DESC)` where `customer_id IS NOT NULL`, and separately `(contact_id, ingested_at DESC)` where `contact_id IS NOT NULL`. Query record history by record ID and time range. Do not index every audit attribute or attempt a globally unique `audit_id` on the partitioned table alone. Keep append-only; retention/archive policy and access controls for historical PII are open questions.
+
+### 4.3 Deduplication: `processed_webhooks`
+
+Columns: `event_id TEXT PRIMARY KEY`, `payload_sha256 BYTEA NOT NULL`, `salesforce_record_id VARCHAR(18) NOT NULL`, `object_type TEXT NOT NULL`, `occurred_at TIMESTAMPTZ NOT NULL`, `accepted_at TIMESTAMPTZ NOT NULL`, `outcome TEXT NOT NULL` (`applied` / `stale` / `matched_echo` / `investigate`), `matched_outbox_id UUID NULL`.
+
+Insert the event marker **in the same transaction** as current-state evaluation and audit writes; a duplicate `event_id` is acknowledged without adding history again. If an existing `event_id` carries a different payload hash, treat it as an integrity/security incident rather than silently accepting it. Keep a **global unique** `event_id` index; do not partition by time or expire markers without a confirmed maximum Salesforce redelivery horizon. At 3 inbound events/s, plan for approximately **94.6 million markers/year** if retention is unbounded.
+
+### 4.4 Durable outbound work: `outbound_outbox`
+
+- Identity/record: `id UUID PRIMARY KEY`, `customer_id UUID NULL REFERENCES customers(id)`, `contact_id UUID NULL REFERENCES contacts(id)`, `CHECK ((customer_id IS NULL) <> (contact_id IS NULL))`, `operation TEXT NOT NULL` (`create` / `update`), `origin_edit_id UUID NOT NULL`, `salesforce_id_at_enqueue VARCHAR(18) NULL`.
+- Payload/provenance: `changed_fields JSONB NOT NULL` (explicit deltas only), `field_versions JSONB NOT NULL` (per-field `{eventAt, source, portalSeq}` at enqueue), `payload_sha256 BYTEA NOT NULL`, `created_at TIMESTAMPTZ NOT NULL`. Retain the original field versions even when the worker skips fields that later lose LWW.
+- Execution/recovery: `status TEXT NOT NULL` (`pending`, `in_flight`, `succeeded`, `skipped`, `failed`, `investigate`); `attempt_count INTEGER NOT NULL DEFAULT 0`, `next_attempt_at TIMESTAMPTZ NULL`, `lease_owner TEXT NULL`, `lease_until TIMESTAMPTZ NULL`, `eligible_at TIMESTAMPTZ NULL`, `last_error TEXT NULL`, `last_http_status INTEGER NULL`, `first_sent_at TIMESTAMPTZ NULL`, `last_sent_at TIMESTAMPTZ NULL`, `last_request_id TEXT NULL`, `salesforce_response_id VARCHAR(18) NULL`, `completed_at TIMESTAMPTZ NULL`, `investigation_reason TEXT NULL`.
+
+**Status / index rule:** Set `eligible_at = next_attempt_at` for `pending`, `eligible_at = lease_until` for `in_flight`; set it to `NULL` for terminal or `investigate` states. Claim due work with a short DB transaction, `eligible_at <= clock_timestamp()`, and `FOR UPDATE SKIP LOCKED`. Use one **static partial index** covering both pending jobs and expired leases:
+
+```sql
+CREATE INDEX outbound_outbox_due_idx
+  ON outbound_outbox (eligible_at, id)
+  WHERE status IN ('pending', 'in_flight');
+```
+
+Do **not** use `lease_until < now()` inside the index predicate: time-relative membership cannot be maintained that way. Transitions must update `eligible_at` atomically with status/lease. An expired lease means work can be reclaimed, **not** that a previous Salesforce request definitely failed. Ambiguous create timeouts go to `investigate` (excluded from automatic dispatch) unless a verified safe retry mechanism exists; failed updates follow the retry/conditional-write rules deferred to Sections 6–7. Retain completed operations and send metadata long enough for late echo investigation (retention period remains open).
+
+**Echo evidence, not proof:** Keep the stable `origin_edit_id`/outbox `id`, Salesforce target ID, actor identity of the exclusive sync user, changed-field values/hash, send window, attempts and any request/response IDs Salesforce actually returns. A webhook does **not** promise to echo our outbox ID or request ID. Matching only on `changedBy` plus values/time is not guaranteed unique; if correlation is ambiguous, record `unmatched_sync_user`, apply any LWW-winning fields, flag history, and never enqueue that inbound event outbound.
+
+### 4.5 Reconciliation cursor: `sync_watermarks`
+
+Columns: `scope TEXT PRIMARY KEY` (e.g., `Customer` or `Contact`), `last_completed_source_watermark TIMESTAMPTZ NULL`, `scan_from TIMESTAMPTZ NULL`, `scan_through TIMESTAMPTZ NULL`, `page_cursor TEXT NULL`, `last_started_at TIMESTAMPTZ NULL`, `last_completed_at TIMESTAMPTZ NULL`, `last_error TEXT NULL`, `updated_at TIMESTAMPTZ NOT NULL`. Only advance the completed watermark after the entire changed-record query window has been applied durably; rescan with the assumed overlap window to cover boundary races. **Inactive unless Salesforce read/query support is confirmed.** Current-record reconciliation cannot reproduce intermediate edits lost during the outage.
+
+**Storage invariants:** (1) A portal save commits record + field history + outbound intent together. (2) A webhook commits processed `event_id` + field history + any current-state merge together; never produces outbound intent. (3) No HTTP 2xx webhook acknowledgment or successful portal-save response precedes the relevant Postgres commit. (4) No audit/history deletion without an explicitly approved retention policy. Exact processing sequences are in Sections 5–10.
 
 ## 5. Inbound path: webhook to Postgres
 
