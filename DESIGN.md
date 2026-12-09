@@ -1,6 +1,6 @@
 # Two-Way Salesforce ↔ Portal Synchronization — Design
 
-**Status:** Sections 1–4 drafted for review; Sections 5–12 intentionally TBD.  
+**Status:** Sections 1–5 drafted for review; Sections 6–12 intentionally TBD.  
 **Scope:** Customers and Contacts (~5 million current records); Salesforce ↔ portal (PostgreSQL).  
 **Decision policy:** Do not introduce CDC, Field History Tracking, Kafka, or Redis without a demonstrated requirement. Do not claim guarantees the provided interfaces cannot support.
 
@@ -196,7 +196,42 @@ Columns: `scope TEXT PRIMARY KEY` (e.g., `Customer` or `Contact`), `last_complet
 
 ## 5. Inbound path: webhook to Postgres
 
-TBD.
+**Entry point:** Salesforce calls `POST /webhooks/salesforce` over HTTPS. The API process applies the inbound change **directly to Postgres**; it never creates outbound work or calls Salesforce within the webhook request. A successful HTTP acknowledgment means the event's deduplication decision and audit are durable, **not** that the event necessarily won current-state LWW.
+
+### 5.1 Processing sequence
+
+1. **Authenticate and validate before a transaction.** Verify the sender using the supported webhook signature (against the original request bytes), or the confirmed bearer-token/mTLS fallback. Validate `eventId`, `recordId`, `objectType`, `occurredAt`, `changedBy`, allowed partial `changedFields`, types, and explicit `null` semantics. Normalize Salesforce IDs consistently. Do not trust `changedBy` as proof of sender identity. For a **previously unknown Contact**, a parent Salesforce ID is required to satisfy the Section 4 relationship constraint; see the P0 question below.
+2. **Start one Postgres transaction; claim `eventId`.** Insert into `processed_webhooks` using `ON CONFLICT DO NOTHING`. A committed duplicate with an identical **canonical-payload** hash is acknowledged without another audit row; a reused ID with different content is an integrity error, not a normal duplicate. Concurrent deliveries of the same ID serialize on its unique constraint. The event marker is never committed separately from state/history.
+3. **Serialize parent resolution when needed.** On a Customer creation/first arrival, or a Contact creation/reparent with a known parent Salesforce ID, acquire the **same transaction-scoped, parent-ID-keyed advisory lock** *before* row locks. This closes a race where a Customer could be inserted and finish linking children just before an uncommitted Contact inserts its pending reference. This lock is **distinct** from the worker's session-level leadership lock. Acquire multiple parent keys in sorted order if reparenting requires both; ordinary Contact field edits need no parent-key lock.
+4. **Find/create and lock records.** Resolve by unique Salesforce ID. For existing rows, lock with `SELECT ... FOR NO KEY UPDATE`. When both entities are involved, lock **Customer before Contact**; when locking multiple Contacts, use ascending `contacts.id`. A Contact whose parent already exists gets `customer_id`; otherwise insert it immediately with `customer_id = NULL` and `pending_parent_salesforce_id = <parent Salesforce ID>` (exactly one populated). Its fields and history are committed now, so it is visible before the Customer arrives. Apply parent reassignment only if its field-level LWW test wins.
+5. **Link waiting Contacts on Customer arrival.** After inserting/updating and locking the Customer, find Contacts where `pending_parent_salesforce_id` matches and `customer_id IS NULL`; lock them in ascending `id`, then set `customer_id` and clear `pending_parent_salesforce_id` **in that Customer transaction**. Recheck the predicate to avoid overwriting a newer relationship. This is **resolution of an already observed relationship**, not a new user edit: do not manufacture a second field-history event or advance its original edit timestamp. A large fan-out may make this transaction too slow; see the limit/open question below.
+6. **Classify echoes and merge fields.** Match sync-user webhook fields to outbound operation evidence only when correlation is sufficiently strong. A matched echo does not acquire a fresh logical edit timestamp or create a second independent edit. For an **unmatched** sync-user webhook, evaluate each field normally and flag its audit row for investigation. For other fields, compare Salesforce `occurredAt` with that field's stored effective timestamp; apply only LWW winners (Salesforce wins exact millisecond cross-source ties). Older fields are not applied but are still audited. If the webhook is a full snapshot rather than the assumed delta, do **not** apply omitted/stale fields blindly.
+7. **Append field audit and finish.** Insert one immutable `field_audit_history` row per received changed field, including losing changes, with actor, source edit time, ingestion time, previously observed local value, `applied_at_ingest`, and echo/investigation metadata. For matched echoes, retain provenance evidence without counting another independent edit. Set `processed_webhooks.outcome`, commit, **then** return `200`.
+
+### 5.2 Concurrency and failure rules
+
+- **Consistent lock order:** parent-key advisory lock(s), then Customer row(s), then Contact row(s) ordered by local UUID. Do **not** lock a Contact and later acquire its Customer lock. A webhook updating only a Contact's non-relationship fields locks that Contact alone.
+- Retry the **entire transaction** after Postgres deadlock `40P01` (or serialization failure `40001`) with bounded jitter. Never acknowledge a rolled-back transaction. Parent linking may wait on another Contact webhook; the shared order prevents a parent↔child lock cycle but does not prevent all possible deadlocks.
+- The Customer-arrival lookup requires a fast index on unresolved children: **propose adding** `CREATE INDEX contacts_pending_parent_idx ON contacts (pending_parent_salesforce_id, id) WHERE pending_parent_salesforce_id IS NOT NULL;` to Section 4 on the next agreed revision. That previously committed section is **not changed here**. Do not run an unindexed scan of millions of Contacts per Customer event.
+- If one Customer has a very large number of waiting Contacts, linking all of them in one transaction could breach the **30-second** target and hold locks too long. The default is same-transaction linking as requested; establish a maximum fan-out or switch to bounded follow-up batches if measurements require it.
+
+| Outcome | HTTP response | Meaning |
+| --- | --- | --- |
+| New valid event committed, including pending-parent Contact or stale LWW loser | `200` | Event and history are durable. |
+| Duplicate `eventId` with identical canonical payload | `200` | Previously committed; no second edit. |
+| Invalid/missing authentication | `401` / `403` | Do not accept or process. |
+| Malformed/unsupported data, including an unknown Contact with no parent reference | `400` / `422` | Cannot safely apply; alert on contract violations. Retry behavior is unconfirmed. |
+| Same `eventId`, different canonical payload | `409` | Integrity incident; alert; do not overwrite prior event. |
+| DB unavailable or transaction retries exhausted | `503` | No acknowledgment; sender retry support is a **P0 external assumption**. |
+
+### 5.3 Open contract questions / limitations
+
+- **P0 — Does every Contact creation (or first-seen Contact) webhook provide its parent Customer's Salesforce ID, even if the Customer webhook has not arrived?** If not, the exactly-one-parent schema cannot insert that Contact without a supported read API, a different schema, or durable deferred-event storage; a `422` alone does **not** guarantee eventual recovery.
+- **P0 — Can an update webhook for a previously unknown Contact arrive before its creation event, with no parent ID?** If yes, the same first-seen-Contact gap applies; out-of-order delivery alone cannot be solved by timestamp LWW.
+- **P0 — Does Salesforce retry non-2xx webhook deliveries, for which statuses and how long?** We must not claim temporary-failure recovery merely from returning `503`.
+- **P1 — What is the largest number of unresolved Contacts for one Customer?** If large, replace the all-in-one linking transaction with bounded linking and revise its visibility target.
+
+**Known limit:** Webhooks that never reach us cannot be audited. Current-state reconciliation is conditional on Salesforce Record API read/query support (Sections 1 and 10). Exact conflict, echo, and outbound protection details remain for Sections 6–9.
 
 ## 6. Outbound path: portal edit to Salesforce Record API
 
