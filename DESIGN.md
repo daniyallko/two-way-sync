@@ -415,7 +415,24 @@ The **11.4/57.1-minute** Section 1 estimates remain the **no-reconciliation base
 
 ## 11. Three operational metrics and escalation thresholds
 
-TBD.
+Use exactly **three primary alerting metrics**. Measure from committed portal edit / actual Salesforce attempts, not just from the next worker poll. Thresholds below are initial operating values to validate against real traffic and incident noise.
+
+| Primary metric | Definition | Warning | Page / escalate |
+| --- | --- | --- | --- |
+| **1. Oldest unsynced live portal edit age** | Seconds since the earliest live portal edit committed locally but has **not** reached a durable Salesforce success outcome; include `pending`, `in_flight`, retry/backoff, expired-lease, and unresolved `investigate` work. Exclude edits proven superseded with no remaining fields to send. During recovery, measure the **live lane** separately from pre-outage backlog (Section 10). | **≥10 seconds** | **≥25 seconds**, immediately; investigate before the **30-second** visibility target is breached. |
+| **2. Salesforce API failure / throttling rate** | Over attempted Salesforce requests, count `429`, `5xx`, network failures and timeouts. Include writes, retries, reads and probes; inspect 80 requests/s budget use as supporting context. | **>1% over 5 minutes** | **>5% for 2 minutes**, or **circuit breaker opens** (immediate page). |
+| **3. Unresolved integrity investigations** | Number of unresolved **distinct incidents**, including ambiguous create outcomes, unmatched sync-user webhooks, conflicting duplicate-event payload hashes, and blocked dependent updates. Also track newly opened incidents over a rolling 5-minute window. | **First new incident** | **≥3 new incidents in 5 minutes**, **any dependent update blocked ≥20 seconds**, or **any duplicate `eventId` with a changed payload hash** (immediate page for possible integrity corruption). |
+
+**Alert interpretation and response:**
+
+- **Metric 1:** Use original local commit time, **not** `next_attempt_at` or lease start, so retries do not reset age. A Salesforce API success is the best available outbound completion signal, **not proof that a user can already see the change**. The 30-second requirement applies when both systems are healthy; an acknowledged outage changes recovery expectations, not the underlying measurement.
+- **Metric 2:** Do **not** page for operating near the internal **80 requests/s** budget by itself; that is expected during drain. Throttle the worker and honor `Retry-After`. Use a minimum sample of **20 attempted requests** for percentage-based warnings/pages, while still paging immediately if the circuit breaker opens. A confirmed six-hour outage remains an incident, not an alert to suppress silently.
+- **Metric 3:** Deduplicate investigation alerts by underlying record/event/outbox operation so repeated retries do not count as new incidents. Preserve evidence and identify the blocked record dependency; do not automatically replay ambiguous creates.
+
+**Visibility gaps and supporting diagnostics (not extra core metrics):**
+
+- **Silent inbound webhook loss:** these three metrics cannot prove Salesforce is still delivering every event. Watch inbound event rate / time since last webhook for suspicious silence (e.g., **2 minutes during normally active periods**) as a **heuristic**, not a guaranteed outage detector. If Salesforce read/query support is confirmed, also inspect reconciliation watermark lag and drift. Without reads or a source heartbeat, **silent inbound loss cannot be reliably detected** (P0 dependency).
+- **Postgres bottlenecks:** inspect transaction and webhook commit latency, connection-pool waits, lock/deadlock retries, outbox claim latency, disk free space, and autovacuum/dead tuples when the primary metrics deteriorate. These are diagnosis signals, **not a fourth paging metric**.
 
 ## 12. Explicit exclusions from this weekend's work
 
